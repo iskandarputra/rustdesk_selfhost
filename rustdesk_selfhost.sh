@@ -39,6 +39,15 @@ is_running() {
   "${DC[@]}" ps 2>/dev/null | grep -q "hbbs.*Up"
 }
 
+# returns true if RustDesk ports are occupied but our Docker containers are NOT running
+port_conflict() {
+  is_running && return 1   # containers own the ports — no conflict
+  for port in 21115 21116 21117; do
+    ss -tlnH "sport = :$port" 2>/dev/null | grep -q . && return 0
+  done
+  return 1
+}
+
 wait_for_key() {
   local i=0
   while [ ! -f data/id_ed25519.pub ] && [ "$i" -lt 15 ]; do
@@ -139,6 +148,13 @@ prune_stale_containers() {
 
 cmd_up() {
   require_env
+  if port_conflict; then
+    err "Ports 21115/21116/21117 are occupied by another process"
+    warn "Likely cause: RustDesk desktop app running as a service"
+    info "Fix: sudo systemctl stop rustdesk && sudo systemctl disable rustdesk"
+    info "Then re-run: ./rustdesk_selfhost.sh up"
+    exit 1
+  fi
   prune_stale_containers
   "${DC[@]}" up -d
   wait_for_key
@@ -177,6 +193,13 @@ cmd_status() {
   # containers
   "${DC[@]}" ps 2>/dev/null | grep -q "hbbs.*Up" && ok "hbbs" || warn "hbbs  stopped"
   "${DC[@]}" ps 2>/dev/null | grep -q "hbbr.*Up" && ok "hbbr" || warn "hbbr  stopped"
+
+  # port conflict — ports occupied but not by our containers
+  if port_conflict; then
+    warn "Port conflict — ports 21115/21116/21117 are in use by another process"
+    warn "Likely: RustDesk desktop app running as a service (systemctl status rustdesk)"
+    warn "Fix:   sudo systemctl stop rustdesk && sudo systemctl disable rustdesk"
+  fi
 
   # ddns timer
   systemctl is-active cf-ddns.timer >/dev/null 2>&1 && ok "DDNS timer" || warn "DDNS timer  not installed"
