@@ -1,0 +1,4 @@
+.env
+.cf-ddns-last-ip
+data/
+.claude/
