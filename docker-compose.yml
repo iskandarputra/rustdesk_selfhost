@@ -2,13 +2,13 @@ services:
   hbbs:
     image: rustdesk/rustdesk-server:latest
     container_name: hbbs
-    command: hbbs -r ${CF_RECORD_NAME}:21117
+    command: hbbs -r ${RUSTDESK_RELAY_HOST}:21117
     ports:
-      - "21114:21114"
-      - "21115:21115"
-      - "21116:21116"
-      - "21116:21116/udp"
-      - "21118:21118"
+      - "${BIND_ADDR:-0.0.0.0}:21114:21114"
+      - "${BIND_ADDR:-0.0.0.0}:21115:21115"
+      - "${BIND_ADDR:-0.0.0.0}:21116:21116"
+      - "${BIND_ADDR:-0.0.0.0}:21116:21116/udp"
+      - "${BIND_ADDR:-0.0.0.0}:21118:21118"
     volumes:
       - ./data:/root
     depends_on:
@@ -20,8 +20,8 @@ services:
     container_name: hbbr
     command: hbbr
     ports:
-      - "21117:21117"
-      - "21119:21119"
+      - "${BIND_ADDR:-0.0.0.0}:21117:21117"
+      - "${BIND_ADDR:-0.0.0.0}:21119:21119"
     volumes:
       - ./data:/root
     restart: unless-stopped

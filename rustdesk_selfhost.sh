@@ -9,6 +9,11 @@ cd "$SCRIPT_DIR"
 # source .env so CF_RECORD_NAME and friends are available throughout
 [ -f .env ] && { set -a; . .env; set +a; }
 
+# backward compat: existing public-mode installs lack these vars
+export RUSTDESK_RELAY_HOST="${RUSTDESK_RELAY_HOST:-${CF_RECORD_NAME:-}}"
+export NETWORK_MODE="${NETWORK_MODE:-public}"
+export BIND_ADDR="${BIND_ADDR:-}"   # empty = 0.0.0.0 (all interfaces) via docker-compose default
+
 # docker compose project name is derived from the folder — never hardcoded
 COMPOSE_PROJECT="$(basename "$SCRIPT_DIR")"
 
@@ -71,32 +76,70 @@ cmd_setup() {
     ok "Docker"
   fi
 
-  # cloudflare token
-  if [ ! -f .env ] || grep -q "replace_with" .env 2>/dev/null; then
-    echo
-    printf "  Cloudflare API token: "
-    read -rs token; echo
-    [ -n "$token" ] || { err "Token required"; exit 1; }
-    { printf 'CF_API_TOKEN=%s\n' "$token"; grep -v '^CF_API_TOKEN=' .env.example; } > .env
-    chmod 600 .env
-    unset token
-    # reload now that .env exists — makes CF_RECORD_NAME available for the rest of setup
-    set -a; . .env; set +a
-    ok "Token saved"
-  else
-    ok "Token"
-  fi
+  # network mode — always ask; show current value as default
+  local cur_mode
+  cur_mode="$(grep '^NETWORK_MODE=' .env 2>/dev/null | cut -d= -f2 || true)"
+  local default_choice=1
+  [ "$cur_mode" = "tailscale" ] && default_choice=2
+  echo
+  printf "  How should clients connect to this server?\n"
+  printf "    ${BOLD}1${R}  Public IP + Cloudflare DDNS  (accessible from the internet)\n"
+  printf "    ${BOLD}2${R}  Tailscale                    (private VPN — no port forwarding needed)\n"
+  printf "  Choice [${default_choice}]: "
+  read -r _choice
+  local mode
+  case "${_choice:-$default_choice}" in
+    2) mode=tailscale ;;
+    *) mode=public ;;
+  esac
 
-  # dns
-  info "Syncing DNS..."
-  "$SCRIPT_DIR/cf-ddns.sh"
-  ok "DNS — ${CF_RECORD_NAME} → $(cat .cf-ddns-last-ip)"
+  if [ "$mode" = "public" ]; then
+    # cloudflare credentials
+    if [ "$mode" != "$cur_mode" ] || [ ! -f .env ] || grep -q "replace_with" .env 2>/dev/null || [ -z "${CF_API_TOKEN:-}" ]; then
+      local token zone record
+      if [ -z "${CF_ZONE_NAME:-}" ] || echo "${CF_ZONE_NAME:-}" | grep -q "replace_with\|example"; then
+        printf "  Domain (e.g. yourdomain.com): "
+        read -r zone
+        [ -n "$zone" ] || { err "Domain required"; exit 1; }
+      else
+        zone="$CF_ZONE_NAME"
+      fi
+      if [ -z "${CF_RECORD_NAME:-}" ] || echo "${CF_RECORD_NAME:-}" | grep -q "replace_with\|yoursubdomain"; then
+        printf "  Record hostname (e.g. rustdesk.${zone}): "
+        read -r record
+        [ -n "$record" ] || { err "Hostname required"; exit 1; }
+      else
+        record="$CF_RECORD_NAME"
+      fi
+      printf "  Cloudflare API token: "
+      read -rs token; echo
+      [ -n "$token" ] || { err "Token required"; exit 1; }
+      cat > .env <<ENVEOF
+NETWORK_MODE=public
+RUSTDESK_RELAY_HOST=${record}
+CF_API_TOKEN=${token}
+CF_ZONE_NAME=${zone}
+CF_RECORD_NAME=${record}
+ENVEOF
+      chmod 600 .env
+      unset token
+      set -a; . .env; set +a
+      export RUSTDESK_RELAY_HOST NETWORK_MODE
+      ok "Config saved"
+    else
+      ok "Config"
+    fi
 
-  # ddns timer — service file is generated here so user/path are always correct
-  # re-installs automatically if this folder was moved
-  if ! systemctl is-active cf-ddns.timer >/dev/null 2>&1; then
-    info "Installing DDNS timer..."
-    sudo tee /etc/systemd/system/cf-ddns.service > /dev/null <<EOF
+    # dns
+    info "Syncing DNS..."
+    "$SCRIPT_DIR/cf-ddns.sh"
+    ok "DNS — ${CF_RECORD_NAME} → $(cat .cf-ddns-last-ip)"
+
+    # ddns timer — service file is generated here so user/path are always correct
+    # re-installs automatically if this folder was moved
+    if ! systemctl is-active cf-ddns.timer >/dev/null 2>&1; then
+      info "Installing DDNS timer..."
+      sudo tee /etc/systemd/system/cf-ddns.service > /dev/null <<SVCEOF
 [Unit]
 Description=Cloudflare DDNS updater — ${CF_RECORD_NAME}
 Wants=network-online.target
@@ -107,13 +150,69 @@ Type=oneshot
 User=$USER
 WorkingDirectory=$SCRIPT_DIR
 ExecStart=$SCRIPT_DIR/cf-ddns.sh
-EOF
-    sudo cp "$SCRIPT_DIR/systemd/cf-ddns.timer" /etc/systemd/system/
-    sudo systemctl daemon-reload
-    sudo systemctl enable --now cf-ddns.timer
-    ok "DDNS timer (every 5 min)"
-  else
-    ok "DDNS timer"
+SVCEOF
+      sudo cp "$SCRIPT_DIR/systemd/cf-ddns.timer" /etc/systemd/system/
+      sudo systemctl daemon-reload
+      sudo systemctl enable --now cf-ddns.timer
+      ok "DDNS timer (every 5 min)"
+    else
+      ok "DDNS timer"
+    fi
+
+  else  # tailscale
+    # install tailscale if missing
+    if ! command -v tailscale >/dev/null 2>&1; then
+      info "Installing Tailscale..."
+      curl -fsSL https://tailscale.com/install.sh | sudo sh
+      ok "Tailscale installed"
+    else
+      ok "Tailscale"
+    fi
+
+    # authenticate / bring up if not connected
+    if ! tailscale status >/dev/null 2>&1; then
+      info "Connecting to Tailscale — a login URL will appear, open it in your browser..."
+      sudo tailscale up
+    fi
+    ok "Tailscale connected"
+
+    local ts_host="${RUSTDESK_RELAY_HOST:-}"
+    # prompt when switching modes, or when no valid tailscale host exists yet
+    local need_hostname_prompt=false
+    [ "$mode" != "$cur_mode" ] && need_hostname_prompt=true
+    { [ -z "$ts_host" ] || echo "$ts_host" | grep -q "replace_with"; } && need_hostname_prompt=true
+    if $need_hostname_prompt; then
+      echo
+      # auto-detect hostname from tailscale (now guaranteed to be running)
+      local detected
+      detected="$(tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // empty' 2>/dev/null || true)"
+      detected="${detected%.}"
+      [ -n "$detected" ] && ts_host="$detected"
+      local prompt="  Tailscale hostname or IP"
+      [ -n "$ts_host" ] && prompt="${prompt} [${ts_host}]"
+      printf "%s: " "$prompt"
+      read -r _input
+      ts_host="${_input:-$ts_host}"
+      [ -n "$ts_host" ] || { err "Hostname required"; exit 1; }
+      ts_host="${ts_host%.}"
+    fi
+
+    # always refresh .env so BIND_ADDR stays current (even on re-runs)
+    local ts_ip
+    ts_ip="$(tailscale ip -4 2>/dev/null || true)"
+    cat > .env <<ENVEOF
+NETWORK_MODE=tailscale
+RUSTDESK_RELAY_HOST=${ts_host}
+BIND_ADDR=${ts_ip}
+ENVEOF
+    chmod 600 .env
+    set -a; . .env; set +a
+    export RUSTDESK_RELAY_HOST NETWORK_MODE BIND_ADDR
+    if [ -n "$ts_ip" ]; then
+      ok "Ports locked to Tailscale IP (${ts_ip})"
+    else
+      warn "Could not detect Tailscale IP — ports will bind to all interfaces"
+    fi
   fi
 
   # containers
@@ -128,7 +227,7 @@ EOF
   local key
   key="$(cat data/id_ed25519.pub 2>/dev/null || echo '<run again in a moment>')"
   printf "  Configure every RustDesk client:\n\n"
-  printf "    ID Server  ${BOLD}${CF_RECORD_NAME}${R}\n"
+  printf "    ID Server  ${BOLD}${RUSTDESK_RELAY_HOST}${R}\n"
   printf "    Key        ${BOLD}%s${R}\n\n" "$key"
 }
 
@@ -201,18 +300,30 @@ cmd_status() {
     warn "Fix:   sudo systemctl stop rustdesk && sudo systemctl disable rustdesk"
   fi
 
-  # ddns timer
-  systemctl is-active cf-ddns.timer >/dev/null 2>&1 && ok "DDNS timer" || warn "DDNS timer  not installed"
-
-  # ip vs dns
-  local ip dns host
-  host="${CF_RECORD_NAME:-<no .env>}"
-  ip="$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || echo '?')"
-  dns="$(dig +short A "$host" @1.1.1.1 2>/dev/null | tail -1)"
-  if [ "$ip" = "$dns" ] && [ "$ip" != "?" ]; then
-    ok "DNS  ${host} → $ip"
+  # network-mode-specific checks
+  if [ "${NETWORK_MODE:-public}" = "tailscale" ]; then
+    local ts_host="${RUSTDESK_RELAY_HOST:-<not set>}"
+    if command -v tailscale >/dev/null 2>&1 && tailscale status >/dev/null 2>&1; then
+      ok "Tailscale  ${ts_host}"
+    elif command -v tailscale >/dev/null 2>&1; then
+      warn "Tailscale  not connected — relay: ${ts_host}"
+    else
+      warn "Tailscale  not installed — clients cannot reach ${ts_host}"
+    fi
   else
-    warn "DNS  mismatch — public IP: ${ip}  DNS: ${dns:-unresolved}"
+    # ddns timer
+    systemctl is-active cf-ddns.timer >/dev/null 2>&1 && ok "DDNS timer" || warn "DDNS timer  not installed"
+
+    # ip vs dns
+    local ip dns host
+    host="${RUSTDESK_RELAY_HOST:-<no .env>}"
+    ip="$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || echo '?')"
+    dns="$(dig +short A "$host" @1.1.1.1 2>/dev/null | tail -1)"
+    if [ "$ip" = "$dns" ] && [ "$ip" != "?" ]; then
+      ok "DNS  ${host} → $ip"
+    else
+      warn "DNS  mismatch — public IP: ${ip}  DNS: ${dns:-unresolved}"
+    fi
   fi
 
   # key

@@ -4,6 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [ -f "$SCRIPT_DIR/.env" ] && set -a && . "$SCRIPT_DIR/.env" && set +a
 
+[ "${NETWORK_MODE:-public}" = "tailscale" ] && exit 0
+
 : "${CF_API_TOKEN:?CF_API_TOKEN not set}"
 : "${CF_ZONE_NAME:?CF_ZONE_NAME not set}"
 : "${CF_RECORD_NAME:?CF_RECORD_NAME not set}"
