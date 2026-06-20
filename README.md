@@ -237,9 +237,11 @@ rustdesk_selfhost/
 ├── .gitignore            ← keeps .env, data/, and runtime files out of git
 ├── LICENSE               ← MIT license
 ├── systemd/
-│   └── cf-ddns.timer     ← fires cf-ddns.service every 5 minutes (public mode only)
+│   ├── cf-ddns.timer            ← fires cf-ddns.service every 5 min (public mode)
+│   └── rustdesk-reconcile.timer ← fires reconcile every 5 min (Tailscale mode)
+├── backups/              ← created by `backup` (gitignored — holds the private key)
 └── data/                 ← created automatically on first start
-    ├── id_ed25519        ← server private key — never share this
+    ├── id_ed25519        ← server private key — chmod 600, never share this
     ├── id_ed25519.pub    ← server public key — paste into every client
     └── *.db              ← hbbs/hbbr state databases
 ```
@@ -486,10 +488,31 @@ The server restarts automatically on reboot (`restart: unless-stopped` in Docker
 | Update to latest version | `./rustdesk_selfhost.sh update` |
 | Health check | `./rustdesk_selfhost.sh status` |
 | Print server public key | `./rustdesk_selfhost.sh key` |
+| Back up keypair + database | `./rustdesk_selfhost.sh backup` |
+| Restore from a backup | `./rustdesk_selfhost.sh restore [file]` |
+| Self-heal (refresh DNS / rebind Tailscale IP) | `./rustdesk_selfhost.sh reconcile` |
 | Live logs — hbbs | `./rustdesk_selfhost.sh logs hbbs` |
 | Live logs — hbbr | `./rustdesk_selfhost.sh logs hbbr` |
 | Live logs — DDNS (public mode only) | `./rustdesk_selfhost.sh logs ddns` |
 | Wipe keypair + data | `./rustdesk_selfhost.sh nuke` ⚠️ |
+
+### Backups
+
+`backup` writes a `chmod 600` tarball of the keypair and database to `./backups/` (gitignored — it contains the private key, so keep a copy off the machine). `restore` defaults to the newest backup if you don't name a file:
+
+```bash
+./rustdesk_selfhost.sh backup
+./rustdesk_selfhost.sh restore                       # newest backup
+./rustdesk_selfhost.sh restore backups/rustdesk-backup-20260621-020000.tar.gz
+```
+
+Restoring the keypair means clients keep working without reconfiguration — the alternative (losing `id_ed25519`) forces a new key on every device.
+
+### Self-recovery
+
+The server restarts on reboot via `restart: unless-stopped`, and both containers now run a `healthcheck` (`status` reports `healthy` rather than just "running", catching a wedged process).
+
+In **Tailscale mode**, a `rustdesk-reconcile.timer` runs every 5 minutes: if the Tailscale IP ever changes it rewrites `BIND_ADDR` and rebinds the containers, and it restarts them if they're down. The one case it *can't* auto-fix is Tailscale node-key expiry (~180 days) — disable key expiry for this node in the Tailscale admin console to avoid a surprise re-login. In **public mode**, the existing `cf-ddns.timer` already covers IP changes.
 
 ---
 
@@ -546,7 +569,7 @@ Run this monthly or when a RustDesk security advisory is published.
 
 ### Protect the private key
 
-`data/id_ed25519` is the server's identity. If it leaks, someone can impersonate your server. Never share it, never commit it, never upload it anywhere.
+`data/id_ed25519` is the server's identity. If it leaks, someone can impersonate your server. Never share it, never commit it, never upload it anywhere. The script keeps it `chmod 600` (owner-only) automatically on every `up`/`restart`/`update`/`restore`, so other local users on the host can't read it — the container would otherwise create it world-readable.
 
 ### Public IP mode — your home IP is visible
 
