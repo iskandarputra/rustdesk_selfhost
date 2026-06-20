@@ -29,11 +29,12 @@ ok()   { printf "  ${GRN}✓${R}  %s\n"     "$*"; }
 warn() { printf "  ${YLW}!${R}  %s\n"     "$*"; }
 err()  { printf "  ${RED}✗${R}  %s\n"     "$*" >&2; }
 info() { printf "  ${DIM}→${R}  %s\n"     "$*"; }
-head() { printf "\n${BOLD}%s${R}\n"        "$*"; }
+section() { printf "\n${BOLD}%s${R}\n"     "$*"; }
 
 # ── docker ───────────────────────────────────────────────────────────────────
 DC=(docker compose)
-id -nG 2>/dev/null | tr ' ' '\n' | grep -qx docker || DC=(sudo docker compose)
+DK=(docker)
+id -nG 2>/dev/null | tr ' ' '\n' | grep -qx docker || { DC=(sudo docker compose); DK=(sudo docker); }
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 require_env() {
@@ -50,6 +51,8 @@ port_conflict() {
   for port in 21115 21116 21117; do
     ss -tlnH "sport = :$port" 2>/dev/null | grep -q . && return 0
   done
+  # 21116/udp is essential (ID registration + heartbeat) — TCP-only check would miss a squatter
+  ss -ulnH "sport = :21116" 2>/dev/null | grep -q . && return 0
   return 1
 }
 
@@ -60,9 +63,27 @@ wait_for_key() {
   done
 }
 
+# the container writes id_ed25519 as root with a default umask (world-readable 644).
+# it's the server's identity — lock it to 600 so other local users can't read it.
+secure_key() {
+  [ -f data/id_ed25519 ] || return 0
+  [ "$(stat -c '%a' data/id_ed25519 2>/dev/null || echo)" = "600" ] && return 0
+  chmod 600 data/id_ed25519 2>/dev/null || sudo chmod 600 data/id_ed25519 2>/dev/null || true
+}
+
+# upsert KEY=VALUE in .env (used by reconcile to refresh BIND_ADDR)
+set_env_var() {
+  local key="$1" val="$2"
+  if grep -q "^${key}=" .env 2>/dev/null; then
+    sed -i "s|^${key}=.*|${key}=${val}|" .env
+  else
+    printf '%s=%s\n' "$key" "$val" >> .env
+  fi
+}
+
 # ── setup ─────────────────────────────────────────────────────────────────────
 cmd_setup() {
-  head "RustDesk — first-time setup"
+  section "RustDesk — first-time setup"
 
   # dependencies
   if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
@@ -168,6 +189,8 @@ SVCEOF
     else
       ok "Tailscale"
     fi
+    # ensure the daemon comes back on reboot (so containers can rebind to the Tailscale IP)
+    sudo systemctl enable --now tailscaled >/dev/null 2>&1 || true
 
     # authenticate / bring up if not connected
     if ! tailscale status >/dev/null 2>&1; then
@@ -213,13 +236,40 @@ ENVEOF
     else
       warn "Could not detect Tailscale IP — ports will bind to all interfaces"
     fi
+
+    # self-heal timer — rebinds containers if the Tailscale IP ever changes,
+    # and brings them back up if they're down. Mirrors the DDNS timer pattern.
+    if ! systemctl is-active rustdesk-reconcile.timer >/dev/null 2>&1; then
+      info "Installing self-heal timer..."
+      sudo tee /etc/systemd/system/rustdesk-reconcile.service > /dev/null <<SVCEOF
+[Unit]
+Description=RustDesk self-host reconcile — ${RUSTDESK_RELAY_HOST}
+Wants=network-online.target
+After=network-online.target tailscaled.service docker.service
+
+[Service]
+Type=oneshot
+User=$USER
+WorkingDirectory=$SCRIPT_DIR
+ExecStart=$SCRIPT_DIR/rustdesk_selfhost.sh reconcile
+SVCEOF
+      sudo cp "$SCRIPT_DIR/systemd/rustdesk-reconcile.timer" /etc/systemd/system/
+      sudo systemctl daemon-reload
+      sudo systemctl enable --now rustdesk-reconcile.timer
+      ok "Self-heal timer (every 5 min)"
+    else
+      ok "Self-heal timer"
+    fi
+    info "Tip: disable key expiry for this node in the Tailscale admin console —"
+    info "     otherwise the node deauthenticates after ~180 days and needs re-login."
   fi
 
   # containers
   info "Starting containers..."
   prune_stale_containers
-  "${DC[@]}" up -d
+  "${DC[@]}" up -d --remove-orphans
   wait_for_key
+  secure_key
   ok "Containers running"
 
   # summary
@@ -255,8 +305,9 @@ cmd_up() {
     exit 1
   fi
   prune_stale_containers
-  "${DC[@]}" up -d
+  "${DC[@]}" up -d --remove-orphans
   wait_for_key
+  secure_key
   cmd_status
 }
 
@@ -271,8 +322,9 @@ cmd_down() {
 cmd_restart() {
   require_env
   "${DC[@]}" down
-  "${DC[@]}" up -d
+  "${DC[@]}" up -d --remove-orphans
   wait_for_key
+  secure_key
   cmd_status
 }
 
@@ -281,17 +333,32 @@ cmd_update() {
   require_env
   info "Pulling latest image..."
   "${DC[@]}" pull
-  "${DC[@]}" up -d
+  "${DC[@]}" up -d --remove-orphans
+  secure_key
+  info "Pruning superseded images..."
+  "${DK[@]}" image prune -f >/dev/null 2>&1 || true
   ok "Updated and restarted"
 }
 
 # ── status ────────────────────────────────────────────────────────────────────
 cmd_status() {
-  head "Status"
+  section "Status"
 
-  # containers
-  "${DC[@]}" ps 2>/dev/null | grep -q "hbbs.*Up" && ok "hbbs" || warn "hbbs  stopped"
-  "${DC[@]}" ps 2>/dev/null | grep -q "hbbr.*Up" && ok "hbbr" || warn "hbbr  stopped"
+  # containers — running state + healthcheck (catches a wedged-but-"Up" container)
+  local c state health
+  for c in hbbs hbbr; do
+    state="$("${DK[@]}" inspect -f '{{.State.Status}}' "$c" 2>/dev/null || echo absent)"
+    health="$("${DK[@]}" inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$c" 2>/dev/null || true)"
+    if [ "$state" = "running" ] && { [ -z "$health" ] || [ "$health" = "healthy" ]; }; then
+      ok "$c  ${health:-running}"
+    elif [ "$state" = "running" ]; then
+      warn "$c  running but ${health}"
+    elif [ "$state" = "absent" ]; then
+      warn "$c  not created"
+    else
+      warn "$c  $state"
+    fi
+  done
 
   # port conflict — ports occupied but not by our containers
   if port_conflict; then
@@ -362,6 +429,72 @@ cmd_nuke() {
   ok "Wiped — run './rustdesk_selfhost.sh up' to generate fresh keys"
 }
 
+# ── backup ──────────────────────────────────────────────────────────────────────
+# Saves the keypair + database. Losing id_ed25519 forces every client to be
+# reconfigured, so this is the one thing worth keeping off-box.
+cmd_backup() {
+  require_env
+  [ -f data/id_ed25519 ] || { err "Nothing to back up — run: ./rustdesk_selfhost.sh up"; exit 1; }
+  mkdir -p backups
+  local dest
+  dest="backups/rustdesk-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+  # data files are root-owned (written by the container) → fall back to sudo.
+  # the whole data dir is captured so the SQLite WAL stays consistent with the db.
+  tar czf "$dest" -C data . 2>/dev/null || sudo tar czf "$dest" -C data .
+  sudo chown "$USER:$USER" "$dest" 2>/dev/null || true
+  chmod 600 "$dest"
+  ok "Backup → $dest  ($(du -h "$dest" | cut -f1))"
+  info "Keep a copy off this machine — it contains the server private key."
+}
+
+# ── restore ─────────────────────────────────────────────────────────────────────
+cmd_restore() {
+  require_env
+  local archive="${1:-}"
+  [ -n "$archive" ] || archive="$(ls -1t backups/rustdesk-backup-*.tar.gz 2>/dev/null | head -1 || true)"
+  [ -n "$archive" ] && [ -f "$archive" ] || { err "No backup found. Usage: ./rustdesk_selfhost.sh restore [file.tar.gz]"; exit 1; }
+  warn "Restores $archive — current keypair + database will be replaced."
+  printf "  Type 'restore' to confirm: "
+  read -r ans
+  [ "$ans" = "restore" ] || { info "Aborted"; return; }
+  "${DC[@]}" down || true
+  sudo rm -rf data && mkdir -p data
+  sudo tar xzf "$archive" -C data
+  secure_key
+  "${DC[@]}" up -d --remove-orphans
+  wait_for_key
+  ok "Restored from $archive"
+  cmd_status
+}
+
+# ── reconcile ─────────────────────────────────────────────────────────────────
+# Idempotent self-heal, run by the systemd timer (Tailscale mode) and safe to run
+# by hand. Runs as the invoking user with no sudo, so it works as a oneshot service.
+cmd_reconcile() {
+  require_env
+  local ts
+  ts="$(date -Iseconds)"
+  if [ "${NETWORK_MODE:-public}" = "tailscale" ]; then
+    if ! tailscale status >/dev/null 2>&1; then
+      # can't be auto-fixed: re-auth is interactive (likely key expiry)
+      echo "[reconcile $ts] Tailscale not connected — run 'sudo tailscale up' to re-authenticate" >&2
+      return 0
+    fi
+    local ip
+    ip="$(tailscale ip -4 2>/dev/null || true)"
+    if [ -n "$ip" ] && [ "$ip" != "${BIND_ADDR:-}" ]; then
+      echo "[reconcile $ts] Tailscale IP changed ${BIND_ADDR:-<none>} -> $ip — rebinding"
+      set_env_var BIND_ADDR "$ip"
+      export BIND_ADDR="$ip"
+      "${DC[@]}" up -d --remove-orphans
+      return 0
+    fi
+    is_running || { echo "[reconcile $ts] containers down — restarting"; "${DC[@]}" up -d --remove-orphans; }
+  else
+    "$SCRIPT_DIR/cf-ddns.sh"
+  fi
+}
+
 # ── default (no args) ─────────────────────────────────────────────────────────
 cmd_default() {
   if [ ! -f .env ] || grep -q "replace_with" .env 2>/dev/null; then
@@ -386,6 +519,9 @@ cmd_help() {
   ${BOLD}./rustdesk_selfhost.sh update${R}             pull latest image + restart
   ${BOLD}./rustdesk_selfhost.sh status${R}             health check
   ${BOLD}./rustdesk_selfhost.sh key${R}                print server public key
+  ${BOLD}./rustdesk_selfhost.sh backup${R}             save keypair + database to ./backups
+  ${BOLD}./rustdesk_selfhost.sh restore [file]${R}     restore from a backup (latest if omitted)
+  ${BOLD}./rustdesk_selfhost.sh reconcile${R}          self-heal: refresh DNS / rebind Tailscale IP
   ${BOLD}./rustdesk_selfhost.sh logs [hbbs|hbbr|ddns]${R}   tail logs
   ${BOLD}./rustdesk_selfhost.sh nuke${R}               wipe keypair + data ⚠️
 
@@ -402,6 +538,9 @@ case "${1:-}" in
   update)          cmd_update ;;
   status)          cmd_status ;;
   key)             cmd_key ;;
+  backup)          cmd_backup ;;
+  restore)         shift; cmd_restore "${1:-}" ;;
+  reconcile)       cmd_reconcile ;;
   logs)            shift; cmd_logs "${1:-}" ;;
   nuke)            cmd_nuke ;;
   help|-h|--help)  cmd_help ;;

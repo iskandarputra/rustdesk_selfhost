@@ -1,0 +1,11 @@
+[Unit]
+Description=RustDesk self-host reconcile (Tailscale IP rebind + container health) every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Unit=rustdesk-reconcile.service
+Persistent=true
+
+[Install]
+WantedBy=timers.target

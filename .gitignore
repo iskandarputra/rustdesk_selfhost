@@ -1,4 +1,5 @@
 .env
 .cf-ddns-last-ip
 data/
+backups/
 .claude/

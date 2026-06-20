@@ -14,6 +14,14 @@ services:
     depends_on:
       - hbbr
     restart: unless-stopped
+    # liveness: confirm hbbs is actually LISTENing on 21116 (0x527C), not just "Up".
+    # dependency-free — reads /proc/net/tcp so it works on the minimal server image.
+    healthcheck:
+      test: ["CMD-SHELL", "awk '$$2 ~ /:527C$$/ && $$4 == \"0A\" {ok=1} END {exit !ok}' /proc/net/tcp"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 
   hbbr:
     image: rustdesk/rustdesk-server:latest
@@ -25,3 +33,10 @@ services:
     volumes:
       - ./data:/root
     restart: unless-stopped
+    # liveness: confirm hbbr is LISTENing on the relay port 21117 (0x527D)
+    healthcheck:
+      test: ["CMD-SHELL", "awk '$$2 ~ /:527D$$/ && $$4 == \"0A\" {ok=1} END {exit !ok}' /proc/net/tcp"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
